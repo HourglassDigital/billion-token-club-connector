@@ -4,7 +4,9 @@ import { constants } from "node:fs";
 import { lstat, opendir, open, readdir, readFile, realpath } from "node:fs/promises";
 import { homedir, platform as osPlatform } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
+import { pipeline } from "node:stream";
 import { pathToFileURL } from "node:url";
+import * as zlib from "node:zlib";
 
 const MAX_LINE = 32 * 1024 * 1024;
 const COUNTERS = ["input", "output", "cacheRead", "cacheCreation", "reasoning"];
@@ -312,28 +314,14 @@ export async function discoverRoots({
   return { found, windows, wsl, limits: hits, entries };
 }
 
-/** The Claude Code history tip: read-only, never edits the member's settings. */
-export async function historyTip(home = homedir()) {
-  let days;
-  try {
-    days = JSON.parse(await readFile(join(home, ".claude/settings.json"), "utf8"))?.cleanupPeriodDays;
-  } catch (e) {
-    if (e.code !== "ENOENT") return null;
-  }
-  if (typeof days === "number" && days >= 365) return null;
-  const kept = typeof days === "number" ? days + " days" : "30 days (the default)";
-  return `History tip: Claude Code deletes history older than ${kept}, and deleted history cannot be recovered. Set "cleanupPeriodDays": 3650 in ~/.claude/settings.json to keep it.`;
-}
-
 // Deleted-history backfill (0.2.8). Claude Code deletes transcripts after
 // cleanupPeriodDays (30 by default) but keeps a daily per-model token summary in
 // <config dir>/stats-cache.json (what /stats shows: {version, dailyModelTokens: [{date,
 // tokensByModel: {model: tokens}}]}, tokens = input + output + cache reads + cache
 // writes). Codex keeps one tokens_used total per thread in $CODEX_HOME/state_<n>.sqlite
-// after a rollout file is gone. Claude (0.2.9): per day and model, the larger of the
-// transcripts and the summary, so a day whose transcripts were partly deleted still
-// counts in full; never their sum, so nothing counts twice. Codex fills only days this
-// machine's own logs have no usage for (gap days).
+// after a rollout file is gone. Per day and model, the larger of the logs and the
+// summary, so a day whose logs were partly deleted still counts in full; never their
+// sum, so nothing counts twice (Claude from 0.2.9, Codex from 0.2.10).
 // Every problem leaves a fixed local code (never uploaded) and adds nothing; log
 // counting never depends on these files.
 export const SUMMARY_MAX = 8 * 1024 * 1024;
@@ -592,7 +580,20 @@ export async function scanUsage(options) {
  * month, this machine's totals and warnings. `local` is printed on this machine only
  * and never uploaded.
  */
-export async function scan({ env = process.env, home = homedir(), platform = osPlatform(), extraRoots = [] } = {}) {
+// Codex compresses rollouts older than 7 days to rollout-*.jsonl.zst and removes the plain
+// file. Node 22.15 and later decompress zstd natively; an older Node skips those files.
+const ZSTD_WARNING = "Some compressed Codex history (.jsonl.zst) needs Node 22.15 or later to read, so its tokens are not counted.";
+const CODEX_LOG = /^rollout-.*\.jsonl(?:\.zst)?$/;
+// Claude Code keeps a replaced transcript as <session>.jsonl.superseded-<timestamp>.
+const CLAUDE_SUPERSEDED = /\.jsonl\.superseded-[^/]+$/;
+function logFile(name, provider) {
+  // The Claude desktop app keeps a second copy of the same traffic in audit.jsonl.
+  if (name === "audit.jsonl" || name.startsWith("audit.jsonl.")) return false;
+  if (name.endsWith(".jsonl")) return true;
+  return provider === "codex" ? CODEX_LOG.test(name) : CLAUDE_SUPERSEDED.test(name);
+}
+
+export async function scan({ env = process.env, home = homedir(), platform = osPlatform(), extraRoots = [], zstd = zlib.createZstdDecompress } = {}) {
   // fileMonths: per kind and month, the files holding at least one counted message.
   const local = {
     files: {},
@@ -604,6 +605,8 @@ export async function scan({ env = process.env, home = homedir(), platform = osP
     backfill: { claude: 0, codex: 0, codes: {} },
   };
   let fileCount = 0;
+  // Codex log files by file number, named as their plain rollout (a .zst suffix dropped).
+  const codexNames = [];
   // A session teleported from another machine keeps that machine's messages, which
   // that machine already counts. Each message records its working folder, so count
   // only messages written here: skip Mac paths on Linux and Linux paths on a Mac.
@@ -767,8 +770,14 @@ export async function scan({ env = process.env, home = homedir(), platform = osP
       const key = provider + ":" + st.dev + ":" + st.ino;
       if (seenFiles.has(key)) return;
       seenFiles.add(key);
+      const compressed = path.endsWith(".zst");
+      if (compressed && typeof zstd !== "function") {
+        if (!local.warnings.includes(ZSTD_WARNING)) local.warnings.push(ZSTD_WARNING);
+        return;
+      }
       local.files[kind] = (local.files[kind] ?? 0) + 1;
       const state = { snapshots: [], kind, file: fileCount++ };
+      if (provider === "codex") codexNames[state.file] = basename(path).replace(/\.zst$/, "");
       let parts = [],
         pendingSize = 0,
         oversized = false;
@@ -783,10 +792,11 @@ export async function scan({ env = process.env, home = homedir(), platform = osP
         }
         record(row, provider, state);
       };
-      for await (const chunk of handle.createReadStream({
-        highWaterMark: 64 * 1024,
-        autoClose: false,
-      })) {
+      const source = handle.createReadStream({ highWaterMark: 64 * 1024, autoClose: false });
+      // A .zst rollout is decompressed as a stream, in memory, into the same chunks and
+      // per-line limit as a plain file; a corrupt one is an unreadable file.
+      const stream = compressed ? pipeline(source, zstd({ chunkSize: 64 * 1024 }), () => {}) : source;
+      for await (const chunk of stream) {
         let start = 0;
         while (start < chunk.length) {
           const newline = chunk.indexOf(10, start);
@@ -857,9 +867,8 @@ export async function scan({ env = process.env, home = homedir(), platform = osP
       } catch {
         note(provider, "unreadable_root");
       }
-    } else if (st.isFile() && path.endsWith(".jsonl")) {
-      // The Claude desktop app keeps a second copy of the same traffic in audit.jsonl.
-      if (basename(path) !== "audit.jsonl") found.push({ path, modified: st.mtimeMs, kind: root.kind });
+    } else if (st.isFile() && logFile(basename(path), provider)) {
+      found.push({ path, modified: st.mtimeMs, kind: root.kind });
     } else if (depth === 0 || !st.isFile()) note(provider, "nonregular_skipped");
   }
   async function scanRoots(roots, provider) {
@@ -875,7 +884,7 @@ export async function scan({ env = process.env, home = homedir(), platform = osP
     }
     found.sort((a, b) => b.modified - a.modified || a.path.localeCompare(b.path));
     for (const file of found) {
-      if (provider === "codex") rollouts.add(basename(file.path));
+      if (provider === "codex") rollouts.add(basename(file.path).replace(/\.zst$/, ""));
       await readLog(file.path, provider, file.kind);
     }
   }
@@ -911,7 +920,8 @@ export async function scan({ env = process.env, home = homedir(), platform = osP
   } else {
     await Promise.all([scanRoots(claudeRoots, "claude"), scanRoots(codexRoots, "codex")]);
   }
-  const buckets = new Map();
+  const buckets = new Map(),
+    codexLogged = new Map();
   function aggregate(provider, value, requests = 1) {
     const key = [value.day, provider, value.model].join(":");
     const old = buckets.get(key) ?? {
@@ -938,6 +948,12 @@ export async function scan({ env = process.env, home = homedir(), platform = osP
     local.fileMonths[kind] ??= {};
     (local.fileMonths[kind][month] ??= new Set()).add(value.file);
     local.totals[provider] += value.total;
+    // Codex log tokens per file, day and model, for the thread-list comparison (local only).
+    if (provider === "codex" && codexNames[value.file] !== undefined) {
+      const rows = codexLogged.get(value.file) ?? new Map();
+      rows.set(key, sum([rows.get(key) ?? 0, value.total]));
+      codexLogged.set(value.file, rows);
+    }
   }
   for (const [key, value] of claude) {
     if (!invalidClaude.has(key)) {
@@ -1045,10 +1061,9 @@ export async function scan({ env = process.env, home = homedir(), platform = osP
       note("codex", "unsafe_total");
     }
   }
-  // Deleted-history backfill, per machine and UTC day. Claude: per model, the larger of
-  // the transcripts and the daily summary, never their sum. Codex: a day with any log
-  // usage keeps the logs alone; the thread list fills only days with none. A failure
-  // here never lowers a log count.
+  // Deleted-history backfill, per machine, UTC day and model: the larger of the logs and
+  // the tool's own totals (Claude's daily summary, Codex's thread list), never their sum.
+  // A failure here never lowers a log count.
   if (!known.invalid) {
     const code = (name) => (local.backfill.codes[name] = (local.backfill.codes[name] ?? 0) + 1);
     const logged = (provider) => new Set([...buckets.values()].filter((x) => x.provider === provider).map((x) => x.day));
@@ -1110,29 +1125,57 @@ export async function scan({ env = process.env, home = homedir(), platform = osP
       code("summary_unreadable");
     }
     try {
-      const days = logged("codex"),
-        seen = new Set(),
-        filled = new Set();
+      const seen = new Set(),
+        filled = new Set(),
+        gone = new Map(),
+        listed = new Set();
       const homes = [...new Set(codexRoots.filter((x) => basename(x.path) === "sessions").map((x) => dirname(x.path)))];
       for (const dir of homes) {
         const threads = await readCodexThreads(dir, code, { seen }).catch(() => (code("threads_unreadable"), null));
         if (!threads) continue;
         const file = fileCount++;
-        let used = false;
         for (const thread of threads) {
-          // A thread whose rollout is still here was counted from that rollout.
-          if (days.has(thread.day) || rollouts.has(basename(thread.rollout))) continue;
-          if (await lstat(thread.rollout).then(() => true, (e) => e.code !== "ENOENT")) continue;
-          try {
-            fill("codex", thread.day, thread.model, thread.tokens, "codex-summary", file);
-            used = true;
-            filled.add(thread.day);
-          } catch {
-            code("threads_bad_count");
+          const name = basename(thread.rollout);
+          // A thread whose rollout (plain or .zst) was read is counted from that rollout.
+          if (rollouts.has(name)) {
+            listed.add(name);
+            continue;
           }
+          // A rollout still on disk that this scan does not read is never filled from the list.
+          if (await lstat(thread.rollout).then(() => true, (e) => e.code !== "ENOENT")) continue;
+          const key = [thread.day, "codex", thread.model].join(":");
+          const old = gone.get(key) ?? { day: thread.day, model: thread.model, tokens: 0, files: new Set() };
+          const tokens = old.tokens + thread.tokens;
+          if (!Number.isSafeInteger(tokens)) {
+            code("threads_bad_count");
+            continue;
+          }
+          gone.set(key, { ...old, tokens, files: old.files.add(file) });
         }
-        if (used) local.files["codex-summary"] = (local.files["codex-summary"] ?? 0) + 1;
       }
+      // What the logs counted, per day and model, from rollouts the thread list holds.
+      const listedLogged = new Map();
+      for (const [file, rows] of codexLogged)
+        if (listed.has(codexNames[file])) for (const [key, total] of rows) listedLogged.set(key, (listedLogged.get(key) ?? 0) + total);
+      // The thread list's count for a day and model is its deleted threads' tokens_used
+      // plus its live threads as their rollouts counted them on that day (exact per day,
+      // where tokens_used would put a multi-day thread wholly on its first day). Per day
+      // and model, the larger of that and the logs, never their sum: a day whose rollouts
+      // were partly deleted is raised by the shortfall; a day the logs cover is unchanged.
+      const used = new Set();
+      for (const [key, { day, model, tokens, files }] of gone) {
+        const counted = buckets.get(key)?.total ?? 0,
+          list = tokens + (listedLogged.get(key) ?? 0);
+        if (list <= counted) continue;
+        try {
+          fill("codex", day, model, list - counted, "codex-summary", [...files][0]);
+          for (const file of files) used.add(file);
+          filled.add(day);
+        } catch {
+          code("threads_bad_count");
+        }
+      }
+      if (used.size) local.files["codex-summary"] = (local.files["codex-summary"] ?? 0) + used.size;
       local.backfill.codex = filled.size;
     } catch {
       code("threads_unreadable");
@@ -1145,7 +1188,7 @@ export async function scan({ env = process.env, home = homedir(), platform = osP
   if (!usage.length) note("connector", "no_usable_usage");
   const data = {
     schemaVersion: 1,
-    connectorVersion: "0.2.9",
+    connectorVersion: "0.2.10",
     status: !usage.length ? "error" : incomplete ? "partial" : "ok",
     coverage: { from: days[0] ?? null, to: days.at(-1) ?? null },
     usage,
@@ -1201,8 +1244,6 @@ export async function main(argv = process.argv.slice(2)) {
       `Local history: ${n(totals.claude + totals.codex)} tokens.\nClaude ${n(totals.claude)} | Codex ${n(totals.codex)} | ${data.status}\nhttps://thehourglass.ai/billion-token-club`,
     );
     console.log(formatLocal(local));
-    const tip = await historyTip();
-    if (tip) console.log(tip);
   }
   if (data.status !== "ok")
     console.error(

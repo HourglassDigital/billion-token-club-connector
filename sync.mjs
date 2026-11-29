@@ -18,11 +18,11 @@ import { createInterface } from "node:readline";
 import { ReadStream, WriteStream } from "node:tty";
 import { execFileSync, spawn } from "node:child_process";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { discoverRoots, formatLocal, historyTip, scan } from "./connect.mjs";
+import { discoverRoots, formatLocal, scan } from "./connect.mjs";
 const SITE = "https://thehourglass.ai";
 const LABEL = "ai.thehourglass.token-club";
 // Must match connectorVersion in connect.mjs and release.json (tested).
-export const VERSION = "0.2.9";
+export const VERSION = "0.2.10";
 // The ed25519 key every release.json must be signed with: base64 of the SPKI DER public key
 // (what `node scripts/token-club-release.mjs keygen` prints). Pinned from 0.2.4: every release
 // needs a release.sig, or updates are refused. (An empty value would fall back to the SHA-256 manifest alone.)
@@ -494,8 +494,6 @@ async function perform(args) {
   if (found.added.length) console.log(addedLines(found.added, directory));
   if (roots.wsl === "pending" || found.windows)
     console.log(`This is WSL. To choose which Windows user folders to count, run this in a terminal: node ${shellQuote(join(directory, "connect.mjs"))} --review`);
-  const tip = await historyTip();
-  if (tip) console.log(tip);
 }
 const MESSAGES = {
   revoked:

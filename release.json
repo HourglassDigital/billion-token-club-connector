@@ -1,7 +1,7 @@
 {
-  "version": "0.2.9",
+  "version": "0.2.10",
   "sha256": {
-    "connect.mjs": "656de53f1c406aef22c92dc66f6ef40c3f97f43fd1f529c0378b5e22579284d2",
-    "sync.mjs": "1ece69b0af0429287a921ad524ef9c188f50a262e6127000fcfa05d18d3a696a"
+    "connect.mjs": "8d7414908f1344729929b4932afeb57200793ab6262d15d2ddc371386f5c9985",
+    "sync.mjs": "3cc8fd64ff85f2824ed5efdadc0de58353daa98eedbf648c99d04854066f14cb"
   }
 }
