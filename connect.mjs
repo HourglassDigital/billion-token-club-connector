@@ -136,12 +136,21 @@ export const WALK_LIMITS = Object.freeze({ depth: 6, entries: 200000, ms: 10000 
 export const HEAD_BYTES = 64 * 1024;
 export const HEAD_LINES = 5;
 const SKIP_NAMES = new Set(["node_modules", ".git", ".cache", "Pictures", "Movies", "Music", ".Trash", ".npm", ".cargo", ".rustup", ".venv", "venv", "site-packages"]);
-const SKIP_PATHS = new Set(["Library/Caches", "Library/Mail", "Library/Messages", "Library/Photos", "go/pkg", ".local/share/Trash"]);
-export function skipped(rel) {
-  const parts = rel.split("/");
-  if (SKIP_NAMES.has(parts.at(-1)) || SKIP_PATHS.has(rel)) return true;
+// AppData/Local and AppData/LocalLow are Windows program caches (from 0.2.11); the Claude
+// desktop app's own folder is under AppData/Roaming and is a known root.
+const SKIP_PATHS = new Set(["Library/Caches", "Library/Mail", "Library/Messages", "Library/Photos", "go/pkg", ".local/share/Trash", "AppData/Local", "AppData/LocalLow"]);
+// rel is always joined with "/" by the walk below, whatever the platform's separator.
+// Windows folder names ignore case, so there the skip list does too.
+const lower = (set) => new Set([...set].map((x) => x.toLowerCase()));
+const SKIP_NAMES_FOLDED = lower(SKIP_NAMES),
+  SKIP_PATHS_FOLDED = lower(SKIP_PATHS);
+export function skipped(rel, platform = osPlatform()) {
+  const fold = platform === "win32";
+  const parts = (fold ? rel.toLowerCase() : rel).split("/");
+  if ((fold ? SKIP_NAMES_FOLDED : SKIP_NAMES).has(parts.at(-1)) || (fold ? SKIP_PATHS_FOLDED : SKIP_PATHS).has(parts.join("/"))) return true;
   // Library/Containers is skipped except Claude's own containers.
-  return parts.length === 3 && parts[0] === "Library" && parts[1] === "Containers" && !/claude/i.test(parts[2]);
+  const [library, containers] = fold ? ["library", "containers"] : ["Library", "Containers"];
+  return parts.length === 3 && parts[0] === library && parts[1] === containers && !/claude/i.test(parts[2]);
 }
 const realIo = { lstat, opendir, open, readFile };
 /**
@@ -201,8 +210,10 @@ export async function discoverRoots({
   const hits = { depth: false, entries: false, time: false };
   let entries = 0;
   const known = knownRoots({ env, home, platform });
+  // Windows folder names ignore case (C:\Users\Ana\.Claude is ~/.claude), so compare them lower-cased there.
+  const same = (path) => (platform === "win32" ? resolve(path).toLowerCase() : resolve(path));
   const skip = new Set(
-    [...known.claudeHomes, ...known.codexHomes, known.ccMirror, ...known.desktop.map((x) => join(x, ".."))].map((x) => resolve(x)),
+    [...known.claudeHomes, ...known.codexHomes, known.ccMirror, ...known.desktop.map((x) => join(x, ".."))].map(same),
   );
   const over = () => {
     if (entries > limits.entries) hits.entries = true;
@@ -285,7 +296,7 @@ export async function discoverRoots({
         if (over()) break;
         const childRel = rel ? rel + "/" + name : name,
           child = join(path, name);
-        if (skipped(childRel) || skip.has(child)) continue;
+        if (skipped(childRel, platform) || skip.has(same(child))) continue;
         if (depth + 1 > limits.depth) {
           hits.depth = true;
           continue;
@@ -609,8 +620,10 @@ export async function scan({ env = process.env, home = homedir(), platform = osP
   const codexNames = [];
   // A session teleported from another machine keeps that machine's messages, which
   // that machine already counts. Each message records its working folder, so count
-  // only messages written here: skip Mac paths on Linux and Linux paths on a Mac.
-  const otherMachine = platform === "darwin" ? /^\/home\// : /^\/Users\//;
+  // only messages written here: skip Mac paths on Linux and Linux paths on a Mac. On
+  // Windows (from 0.2.11) a working folder is C:\... or \\server\..., so any folder that starts
+  // with a single "/" was written on a Mac or Linux machine.
+  const otherMachine = platform === "darwin" ? /^\/home\// : platform === "win32" ? /^\/(?!\/)/ : /^\/Users\//;
   const diagnostics = new Map();
   let incomplete = false;
   const note = (provider, code, fatal = true) => {
@@ -1188,7 +1201,7 @@ export async function scan({ env = process.env, home = homedir(), platform = osP
   if (!usage.length) note("connector", "no_usable_usage");
   const data = {
     schemaVersion: 1,
-    connectorVersion: "0.2.10",
+    connectorVersion: "0.2.11",
     status: !usage.length ? "error" : incomplete ? "partial" : "ok",
     coverage: { from: days[0] ?? null, to: days.at(-1) ?? null },
     usage,

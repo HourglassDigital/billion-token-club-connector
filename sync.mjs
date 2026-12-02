@@ -22,18 +22,19 @@ import { discoverRoots, formatLocal, scan } from "./connect.mjs";
 const SITE = "https://thehourglass.ai";
 const LABEL = "ai.thehourglass.token-club";
 // Must match connectorVersion in connect.mjs and release.json (tested).
-export const VERSION = "0.2.10";
+export const VERSION = "0.2.11";
 // The ed25519 key every release.json must be signed with: base64 of the SPKI DER public key
 // (what `node scripts/token-club-release.mjs keygen` prints). Pinned from 0.2.4: every release
 // needs a release.sig, or updates are refused. (An empty value would fall back to the SHA-256 manifest alone.)
 export const RELEASE_PUBLIC_KEY = "MCowBQYDK2VwAyEAi0VwqTrl++gyWx7Q3DoieudIpPlQR0b0yuQ3dal+OZk=";
-export const stateDirectory = () =>
-  platform() === "darwin"
-    ? join(homedir(), "Library/Application Support/Hourglass Token Club")
-    : join(
-        process.env.XDG_STATE_HOME || join(homedir(), ".local/state"),
-        "hourglass-token-club",
-      );
+// The folder Token Club keeps its files in. Windows (from 0.2.11): %LOCALAPPDATA%, inside the
+// user's own profile, so no administrator rights are needed.
+export const stateDirectory = ({ os = platform(), env = process.env, home = homedir() } = {}) =>
+  os === "darwin"
+    ? join(home, "Library/Application Support/Hourglass Token Club")
+    : os === "win32"
+      ? join(env.LOCALAPPDATA || join(home, "AppData", "Local"), "Hourglass Token Club")
+      : join(env.XDG_STATE_HOME || join(home, ".local/state"), "hourglass-token-club");
 async function save(path, value) {
   const temporary = path + "." + randomUUID();
   await writeFile(temporary, JSON.stringify(value), {
@@ -75,6 +76,7 @@ export const saveRoots = (directory, state) => save(join(directory, "roots.json"
 // pipes stdin). None at all (cron, launchd, no terminal) means never prompt.
 function terminal() {
   if (process.stdin.isTTY && process.stdout.isTTY) return { input: process.stdin, output: process.stdout, close() { this.lines?.return(); } };
+  if (platform() === "win32") return null;
   try {
     const fd = openSync("/dev/tty", "r+");
     const input = new ReadStream(fd),
@@ -167,7 +169,7 @@ function addedLines(added, directory) {
   return (
     `Found ${added.length} more history folder${added.length === 1 ? "" : "s"}, now counted: ${counts.join(", ")}.\n` +
     added.map(([path, v]) => `  ${label[v.provider]}: ${path}\n`).join("") +
-    `Totals only are uploaded, never paths. To stop counting one, run: node ${shellQuote(join(directory, "connect.mjs"))} --review`
+    `Totals only are uploaded, never paths. To stop counting one, run: node ${displayQuote(join(directory, "connect.mjs"))} --review`
   );
 }
 async function api(path, body, credential) {
@@ -200,8 +202,14 @@ const run = (command, args, input) =>
     stdio: ["pipe", "pipe", "pipe"],
     encoding: "utf8",
     timeout: 15000,
+    // No shell ever reads these arguments, and on Windows no console window opens for them.
+    shell: false,
+    windowsHide: true,
   });
 const shellQuote = (text) => "'" + text.replaceAll("'", "'\\''") + "'";
+// A path in a command printed for the member to type: single quotes for a Mac or Linux shell,
+// double quotes on Windows, which PowerShell and cmd both read (a Windows path holds no ").
+const displayQuote = (text) => (platform() === "win32" ? '"' + text + '"' : shellQuote(text));
 const xml = (text) =>
   text
     .replaceAll("&", "&amp;")
@@ -216,7 +224,88 @@ function cronLines() {
     throw new Error("scheduler_unavailable");
   }
 }
+// Windows (from 0.2.11): a per-user Task Scheduler task, made and removed with schtasks.exe
+// (no shell), running as the signed-in user with no stored password and no administrator
+// rights. Task Scheduler starts wscript.exe on a small launcher, which starts Node with its
+// window hidden, so no console flashes up every 15 minutes. Only this task is touched.
+export const TASK = "Hourglass Token Club";
+export const LAUNCHER = "launch-hidden.js";
+const xmlTime = (date) => {
+  const two = (n) => String(n).padStart(2, "0");
+  return `${date.getFullYear()}-${two(date.getMonth() + 1)}-${two(date.getDate())}T${two(date.getHours())}:${two(date.getMinutes())}:${two(date.getSeconds())}`;
+};
+// The launcher: JScript (not VBScript, which Windows is phasing out), run by wscript.exe.
+// Window style 0 is hidden; it waits for the sync so Task Scheduler sees how long it ran.
+export const launcherScript = (node, sync) =>
+  "// Hourglass Token Club: starts the background sync with no window. Task Scheduler runs this every 15 minutes.\r\n" +
+  `new ActiveXObject("WScript.Shell").Run(${JSON.stringify('"' + node + '" "' + sync + '" --background')}, 0, true);\r\n`;
+// The task: every 15 minutes, first run 15 minutes after install (the install has just synced),
+// on battery too, as the signed-in user only (InteractiveToken: no password is stored), one at a time.
+export const taskXml = (launcher, start) =>
+  `<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <RegistrationInfo><Description>Hourglass Token Club: uploads Claude and Codex token totals every 15 minutes.</Description></RegistrationInfo>
+  <Triggers><TimeTrigger><StartBoundary>${xmlTime(start)}</StartBoundary><Repetition><Interval>PT15M</Interval><StopAtDurationEnd>false</StopAtDurationEnd></Repetition><Enabled>true</Enabled></TimeTrigger></Triggers>
+  <Principals><Principal id="Author"><LogonType>InteractiveToken</LogonType><RunLevel>LeastPrivilege</RunLevel></Principal></Principals>
+  <Settings><MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy><DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries><StopIfGoingOnBatteries>false</StopIfGoingOnBatteries><StartWhenAvailable>true</StartWhenAvailable><ExecutionTimeLimit>PT30M</ExecutionTimeLimit><Enabled>true</Enabled></Settings>
+  <Actions Context="Author"><Exec><Command>wscript.exe</Command><Arguments>${xml('//B //Nologo //E:JScript "' + launcher + '"')}</Arguments></Exec></Actions>
+</Task>
+`;
+// Whether our task exists. schtasks /Query /TN exits 1 for a missing task, but also for other
+// errors (access denied, the Task Scheduler service stopped), and its message is translated on a
+// non-English Windows. So the task counts as absent only when that query exits 1 AND a full task
+// list (whose format is the same in every language) succeeds without it. Anything else stops the
+// removal with task_query_failed, before any file is deleted, so no task is left running orphaned.
+export function taskExists(exec = run) {
+  let failure;
+  try {
+    exec("schtasks.exe", ["/Query", "/TN", TASK]);
+    return true;
+  } catch (error) {
+    failure = error;
+  }
+  const reason = String(failure?.stderr || failure?.message || "unknown error").trim().split(/\r?\n/)[0].slice(0, 200);
+  // Access denied is never "not found", whatever the list says (Website Master, 2 Dec 2026).
+  const text = String(failure?.stderr || "") + " " + String(failure?.message || "");
+  const denied = (/access/i.test(text) && /denied/i.test(text)) || /0x80070005/i.test(text);
+  let list = null;
+  if (failure?.status === 1 && !denied)
+    try {
+      list = String(exec("schtasks.exe", ["/Query", "/FO", "CSV", "/NH"]));
+    } catch {}
+  if (list !== null && !list.split(/\r?\n/).some((line) => line.startsWith(`"\\${TASK}"`))) return false;
+  throw Object.assign(new Error("task_query_failed"), { detail: reason });
+}
+export async function windowsSchedule(directory, { remove = false, exec = run, node = process.execPath, now = new Date() } = {}) {
+  const launcher = join(directory, LAUNCHER),
+    definition = join(directory, "task.xml");
+  if (remove) {
+    // Only our own task, by its exact name: asked about first, deleted only when it exists.
+    if (taskExists(exec))
+      try {
+        exec("schtasks.exe", ["/Delete", "/TN", TASK, "/F"]);
+      } catch {
+        throw new Error("scheduler_unavailable");
+      }
+    for (const file of [launcher, definition])
+      await unlink(file).catch((error) => {
+        if (error.code !== "ENOENT") throw error;
+      });
+    return;
+  }
+  await writeFile(launcher, launcherScript(node, join(directory, "sync.mjs")), { mode: 0o600 });
+  // schtasks reads a task definition as UTF-16 with a byte order mark.
+  await writeFile(definition, Buffer.from("\ufeff" + taskXml(launcher, new Date(now.getTime() + 15 * 60 * 1000)), "utf16le"), { mode: 0o600 });
+  try {
+    exec("schtasks.exe", ["/Create", "/TN", TASK, "/XML", definition, "/F"]);
+  } catch {
+    throw new Error("scheduler_unavailable");
+  } finally {
+    await unlink(definition).catch(() => {});
+  }
+}
 async function schedule(directory, remove = false) {
+  if (platform() === "win32") return windowsSchedule(directory, { remove });
   if (platform() === "darwin") {
     const path = join(homedir(), "Library/LaunchAgents", LABEL + ".plist");
     if (remove) {
@@ -292,6 +381,25 @@ export async function selfUpdate(directory, { site = SITE, current = VERSION, ge
   }
   return "updated";
 }
+// Opens the approval page in the browser. The address is always one argument and no shell
+// ever reads it, so nothing in it can run as a command; only https addresses are opened.
+// Windows uses rundll32's URL handler, not `cmd /c start`, which would parse the address.
+export function openBrowser(url, { os = platform(), env = process.env, start = spawn } = {}) {
+  if (typeof url !== "string" || !url.startsWith("https://")) return false;
+  const opener =
+    os === "darwin"
+      ? ["open", [url]]
+      : os === "win32"
+        ? ["rundll32.exe", ["url.dll,FileProtocolHandler", url]]
+        : env.DISPLAY || env.WAYLAND_DISPLAY
+          ? ["xdg-open", [url]]
+          : null;
+  if (!opener) return false;
+  const child = start(opener[0], opener[1], { stdio: "ignore", detached: true, shell: false, windowsHide: true });
+  child.on("error", () => {});
+  child.unref();
+  return true;
+}
 async function approve(config, path) {
   const pending = await api("pair/start", {
     installationId: config.installationId,
@@ -301,19 +409,7 @@ async function approve(config, path) {
       pending.verificationUri +
       "\nGitHub sign-in opens in your browser. On a VPS, open the link on your phone.",
   );
-  if (
-    platform() === "darwin" ||
-    process.env.DISPLAY ||
-    process.env.WAYLAND_DISPLAY
-  ) {
-    const child = spawn(
-      platform() === "darwin" ? "open" : "xdg-open",
-      [pending.authUri],
-      { stdio: "ignore", detached: true },
-    );
-    child.on("error", () => {});
-    child.unref();
-  }
+  openBrowser(pending.authUri);
   const until = Date.now() + 600000;
   while (Date.now() < until) {
     await new Promise((resolve) => setTimeout(resolve, 5000));
@@ -389,6 +485,7 @@ async function perform(args) {
       "last-sync.json",
       "roots.json",
       "sync.lock",
+      LAUNCHER,
     ])
       await unlink(join(directory, file)).catch((error) => {
         if (error.code !== "ENOENT") throw error;
@@ -401,7 +498,8 @@ async function perform(args) {
     );
     return;
   }
-  await chmod(directory, 0o700);
+  // File modes mean nothing on Windows, where the user profile's own access rules apply.
+  if (platform() !== "win32") await chmod(directory, 0o700);
   const roots = await loadRoots(directory);
   if (args.includes("--review")) {
     await discover(directory, roots, { walk: true, interactive: true });
@@ -411,7 +509,7 @@ async function perform(args) {
     if (!answered.length) console.log("No other Claude or Codex history folders found.");
     for (const [path, value] of answered)
       console.log(`${label[value.provider]}: ${path} (${value.answer === "yes" ? "counted" : "not counted"})`);
-    if (answered.length && !asked) console.log(`To turn one off, run this in a terminal: node ${shellQuote(join(directory, "connect.mjs"))} --review`);
+    if (answered.length && !asked) console.log(`To turn one off, run this in a terminal: node ${displayQuote(join(directory, "connect.mjs"))} --review`);
     return;
   }
   if (!config.credential) {
@@ -493,7 +591,7 @@ async function perform(args) {
     console.log("The search for history folders stopped at its " + (found.hits.limits.time ? "time" : "size") + " limit; some folders were not checked.");
   if (found.added.length) console.log(addedLines(found.added, directory));
   if (roots.wsl === "pending" || found.windows)
-    console.log(`This is WSL. To choose which Windows user folders to count, run this in a terminal: node ${shellQuote(join(directory, "connect.mjs"))} --review`);
+    console.log(`This is WSL. To choose which Windows user folders to count, run this in a terminal: node ${displayQuote(join(directory, "connect.mjs"))} --review`);
 }
 const MESSAGES = {
   revoked:
@@ -502,8 +600,9 @@ const MESSAGES = {
   approval_required:
     "Approve this machine by running the install command first.",
   scheduler_unavailable:
-    "Background sync could not be installed. Check that cron or launchd is available.",
-  unsupported_platform: "This connector supports Mac and Linux.",
+    "Background sync could not be installed. Check that cron, launchd or Task Scheduler is available.",
+  unsupported_platform: "This connector supports Mac, Linux and Windows.",
+  task_query_failed: "Windows Task Scheduler could not be asked about the Token Club task, so nothing was removed from this computer. Run the remove command again.",
   run_installer: "Use the install command from the Token Club page.",
   invalid_arguments: "Invalid arguments. Use --help for supported options.",
   no_usable_usage:
@@ -517,7 +616,8 @@ const MESSAGES = {
   server_unavailable: "The service is unavailable. Try again shortly.",
 };
 export const explain = (error) =>
-  MESSAGES[error?.message] || "Sync failed. Run the install command again or check My machines.";
+  (MESSAGES[error?.message] || "Sync failed. Run the install command again or check My machines.") +
+  (error?.detail ? ` (${error.detail})` : "");
 export async function main(args = process.argv.slice(2)) {
   if (args.includes("--help")) return perform(args);
   const directory = dirname(fileURLToPath(import.meta.url));

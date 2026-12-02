@@ -1,14 +1,16 @@
 # Billion Token Club connector
 
-The Billion Token Club is a public leaderboard of how many tokens people run through Claude Code and Codex, kept by Hourglass AI at [thehourglass.ai/billion-token-club](https://thehourglass.ai/billion-token-club). This connector is the program that does the counting. It reads the history files Claude Code, the Claude desktop app and Codex already keep on your machine, adds up the token counts per day and model, and uploads those totals every 15 minutes. It is two plain JavaScript files (`connect.mjs` and `sync.mjs`) and a short bash installer (`install.sh`), with no dependencies beyond Node.js.
+The Billion Token Club is a public leaderboard of how many tokens people run through Claude Code and Codex, kept by Hourglass AI at [thehourglass.ai/billion-token-club](https://thehourglass.ai/billion-token-club). This connector is the program that does the counting. It reads the history files Claude Code, the Claude desktop app and Codex already keep on your machine, adds up the token counts per day and model, and uploads those totals every 15 minutes. It is two plain JavaScript files (`connect.mjs` and `sync.mjs`) and a short JavaScript installer (`install.mjs`), with no dependencies beyond Node.js 20 or newer. One command installs it on a Mac, on Linux and on Windows; paste it into Terminal, a Linux shell, PowerShell or cmd:
 
 ```sh
-curl -fsSL https://thehourglass.ai/billion-token-club/install.sh | bash
+node -e "fetch('https://thehourglass.ai/billion-token-club/install.mjs').then(r=>r.ok?r.text():Promise.reject(r.status)).then(t=>import('data:text/javascript,'+encodeURIComponent(t))).then(m=>m.main(process.argv.slice(1))).then(c=>process.exitCode=c,e=>{console.error('Token Club could not start: '+e+'. Run the command again.');process.exitCode=1})"
 ```
+
+It downloads `install.mjs` and runs it with Node.js. The older Mac and Linux command, `curl -fsSL https://thehourglass.ai/billion-token-club/install.sh | bash`, still works exactly as before.
 
 The same files are public at [github.com/HourglassDigital/billion-token-club-connector](https://github.com/HourglassDigital/billion-token-club-connector), a mirror of the files `thehourglass.ai/billion-token-club/` serves, updated whenever they change.
 
-You are right to be wary of piping a script into bash. This page tells you exactly what the connector reads, what it sends, what it installs and how to check all of that yourself before you run anything. The code is the source of truth: where this README and the code ever disagree, the code wins, and we would like to hear about it.
+You are right to be wary of running a script straight from the internet. This page tells you exactly what the connector reads, what it sends, what it installs and how to check all of that yourself before you run anything. The code is the source of truth: where this README and the code ever disagree, the code wins, and we would like to hear about it.
 
 - [What leaves your machine](#what-leaves-your-machine)
 - [What never leaves your machine](#what-never-leaves-your-machine)
@@ -142,7 +144,7 @@ Everything is opened read-only. Symbolic links inside history folders are not fo
 
 **Claude desktop app** (Cowork and Claude Code inside the app)
 
-- Every `.claude/projects` and `.claude/transcripts` folder at any depth under `local-agent-mode-sessions` and `claude-code-sessions` in `~/Library/Application Support/Claude` (macOS) or `$XDG_CONFIG_HOME/Claude` (Linux). `audit.jsonl` is a second copy of the same traffic and is never counted.
+- Every `.claude/projects` and `.claude/transcripts` folder at any depth under `local-agent-mode-sessions` and `claude-code-sessions` in `~/Library/Application Support/Claude` (macOS), `%APPDATA%\Claude` (Windows) or `$XDG_CONFIG_HOME/Claude` (Linux). `audit.jsonl` is a second copy of the same traffic and is never counted.
 
 **Codex** (CLI, IDE extension, desktop app)
 
@@ -201,13 +203,15 @@ Do not use `sync.mjs --json` to preview: it performs a real sync and uploads, th
 
 ## What it installs
 
-The installer checks for Node.js 20 or newer, downloads `release.json`, `connect.mjs` and `sync.mjs` into a temporary folder, checks each script's SHA-256 against `release.json`, copies them into the install folder and runs `node sync.mjs --install`, which starts the GitHub approval and sets up the schedule. It never asks for a password, never uses `sudo`, installs no packages and refuses to install into a folder that is a symbolic link.
+The installer (`install.mjs`) checks for Node.js 20 or newer, downloads `release.json`, `release.sig`, `connect.mjs` and `sync.mjs` into a temporary folder, checks that `release.json` is signed with the key below and each script's SHA-256 against `release.json`, copies them into the install folder and runs `node sync.mjs --install`, which starts the approval in your browser and sets up the schedule. It never asks for a password, never needs `sudo` or administrator rights, installs no packages and refuses to install into a folder that is a link. (`install.sh`, the older Mac and Linux installer, does the same without the signature check.)
 
-| | macOS | Linux |
-| --- | --- | --- |
-| Install folder | `~/Library/Application Support/Hourglass Token Club` | `${XDG_STATE_HOME:-~/.local/state}/hourglass-token-club` |
-| Schedule | A launchd agent, `~/Library/LaunchAgents/ai.thehourglass.token-club.plist` | One line in your user crontab |
-| Interval | `StartInterval` 900 seconds, not run at load | `*/15 * * * *` |
+| | macOS | Linux | Windows |
+| --- | --- | --- | --- |
+| Install folder | `~/Library/Application Support/Hourglass Token Club` | `${XDG_STATE_HOME:-~/.local/state}/hourglass-token-club` | `%LOCALAPPDATA%\Hourglass Token Club` |
+| Schedule | A launchd agent, `~/Library/LaunchAgents/ai.thehourglass.token-club.plist` | One line in your user crontab | A Task Scheduler task, `Hourglass Token Club`, for you only, with no stored password and no administrator rights |
+| Interval | `StartInterval` 900 seconds, not run at load | `*/15 * * * *` | Every 15 minutes, first 15 minutes after install, on battery too |
+
+On Windows the task runs `wscript.exe` on `launch-hidden.js`, a two-line launcher in the install folder that starts `sync.mjs --background` with its window hidden, so no console window flashes up every 15 minutes. The approval page opens with Windows' own URL handler (`rundll32 url.dll,FileProtocolHandler`), the address passed as one argument with no shell.
 
 The crontab line looks like this; every other line in your crontab is kept exactly as it was:
 
@@ -217,7 +221,7 @@ The crontab line looks like this; every other line in your crontab is kept exact
 
 Both schedules run `sync.mjs --background` with the absolute path of the Node.js you installed with. If you later move or replace that Node.js, run the install command again.
 
-Files in the install folder (folder mode `700`, every file mode `600`, owner only):
+Files in the install folder (on a Mac and Linux folder mode `700`, every file mode `600`, owner only; on Windows your user profile's own access rules apply):
 
 | File | Contents |
 | --- | --- |
@@ -242,15 +246,15 @@ Before reading anything in a downloaded `release.json`, the updater checks that 
 What the signature does and does not protect against:
 
 - It does protect connected machines from someone who can change files on our website or its hosting but does not hold the signing key: they cannot push code through the updater.
-- It does not protect the first install. `install.sh` checks the scripts against `release.json` from the same server, which catches a broken or inconsistent download, not a compromised server. HTTPS is the trust boundary there; you can check the signature yourself, below.
+- It protects the first install made with `install.mjs`, which checks the same signature before it installs anything. It does not cover `install.mjs` itself, which the command downloads over HTTPS; read it first if you like. The older `install.sh` checks the scripts against `release.json` from the same server only, which catches a broken or inconsistent download, not a compromised server; you can check the signature yourself, below.
 - It does not protect against us. Whoever holds the signing key can ship new code to every connected machine within about 15 minutes. That is the trade-off of automatic updates, and the reason the code is public: you can read each release.
 - It does not prevent a downgrade. The updater installs any validly signed release whose version differs from the installed one, so an older signed release could be served again.
-- `install.sh` and this README are not covered by the signature.
+- `install.mjs`, `install.sh` and this README are not covered by the signature.
 
 **Check a download yourself.** Download the files into an empty folder:
 
 ```sh
-for f in release.json release.sig connect.mjs sync.mjs install.sh; do
+for f in release.json release.sig connect.mjs sync.mjs install.mjs; do
   curl --proto '=https' --tlsv1.2 -fsSO "https://thehourglass.ai/billion-token-club/$f"
 done
 ```
@@ -270,7 +274,7 @@ node -e 'const c=require("crypto"),fs=require("fs");const key=c.createPublicKey(
 grep -n 'RELEASE_PUBLIC_KEY = ' sync.mjs
 ```
 
-**Install without piping to bash.** `install.sh` downloads its own fresh copies, so checking your copies does not guarantee it runs the same bytes. To install exactly the files you checked, do by hand what `install.sh` does:
+**Install exactly the files you checked.** `install.mjs` downloads its own fresh copies, so checking your copies does not guarantee it runs the same bytes. To install exactly the files you checked, do by hand what `install.mjs` does (on Windows, copy them into `%LOCALAPPDATA%\Hourglass Token Club` and run `node "%LOCALAPPDATA%\Hourglass Token Club\sync.mjs" --install` from cmd):
 
 ```sh
 dir="$HOME/Library/Application Support/Hourglass Token Club"   # Linux: dir="${XDG_STATE_HOME:-$HOME/.local/state}/hourglass-token-club"
@@ -285,8 +289,8 @@ The connector only syncs from that folder; from anywhere else `sync.mjs` stops w
 
 | What you do | On your machine | On our server |
 | --- | --- | --- |
-| **Uninstall**: `curl -fsSL https://thehourglass.ai/billion-token-club/install.sh \| bash -s -- --uninstall`, or `node "<install folder>/sync.mjs" --uninstall` | Removes the launchd agent or crontab line and deletes `config.json`, `connect.mjs`, `sync.mjs`, `last-sync.json`, `roots.json`, `sync.lock`, and the install folder if nothing else is in it. | Revokes the credential first and deletes the machine and all its usage rows. If the server cannot be reached, nothing is removed locally either; run it again when you are online. |
-| **Remove the machine** on the website, under My machines | The next background sync gets a "revoked" reply and removes its own launchd agent or crontab line. The install folder and its files stay until you delete them or run the uninstall command. | Deletes the machine and all its usage rows straight away; further uploads from it are refused. |
+| **Uninstall**: the install command with ` -- --uninstall` on the end (or the older `curl -fsSL https://thehourglass.ai/billion-token-club/install.sh \| bash -s -- --uninstall`), or `node "<install folder>/sync.mjs" --uninstall` | Removes the launchd agent, crontab line or Task Scheduler task (only its own) and deletes `config.json`, `connect.mjs`, `sync.mjs`, `last-sync.json`, `roots.json`, `sync.lock`, `launch-hidden.js` (Windows), and the install folder if nothing else is in it. | Revokes the credential first and deletes the machine and all its usage rows. If the server cannot be reached, nothing is removed locally either; run it again when you are online. |
+| **Remove the machine** on the website, under My machines | The next background sync gets a "revoked" reply and removes its own launchd agent, crontab line or scheduled task. The install folder and its files stay until you delete them or run the uninstall command. | Deletes the machine and all its usage rows straight away; further uploads from it are refused. |
 | **Stop counting a folder**: `node "<install folder>/connect.mjs" --review` on a terminal | Lists every found folder and asks about each (Enter keeps the current setting). A folder turned off is never counted again, even if a later search finds it. | Future uploads leave it out. Past days already uploaded are not lowered, because the server never lowers a finished day (see below). To remove those counts, remove the machine and install again. |
 | **Hide my name**, on your own machines panel on the website | Nothing. | Your name and handle show as "Anonymous member" everywhere public. Your tokens still count in totals, ranks and statistics, and you still see your own name. |
 
@@ -294,7 +298,7 @@ Removing every machine leaves your member record (GitHub id, handle and display 
 
 ## How tokens are counted
 
-- **Claude**: input + output + cache reads + cache writes. Each message counts once, by its message id, even when it appears in several files or several streaming snapshots. Zero-usage synthetic messages are ignored. A message whose recorded working folder belongs to the other operating system (a Linux path on a Mac, or the reverse) came from another machine and is skipped, since that machine counts it.
+- **Claude**: input + output + cache reads + cache writes. Each message counts once, by its message id, even when it appears in several files or several streaming snapshots. Zero-usage synthetic messages are ignored. A message whose recorded working folder belongs to the other operating system (a Linux path on a Mac, or the reverse; on Windows, any path starting with a single `/`) came from another machine and is skipped, since that machine counts it.
 - **Codex**: input + output. Cached input and reasoning are already inside those, so they are not added again. Newer Codex logs record each model response once, and each response id counts once across every file. Older logs are counted from their usage snapshots, file by file, with copies of the same snapshot counted once.
 - **Deleted history.** Claude Code deletes transcripts older than `cleanupPeriodDays` (30 days by default) but keeps a daily per-model total in `stats-cache.json`. For each day and model the connector takes the larger of the transcript count and that summary, never the sum. Codex keeps a per-thread total in its SQLite state; a thread whose log file is gone fills only days with no other Codex usage, all on the day the thread started. These rows carry the whole count in `input`, so their input and output split is not meaningful.
 - **Days** are UTC, from each record's timestamp. The server refuses days before 2025-01-01, and the deleted-history fill skips them.
@@ -302,15 +306,15 @@ Removing every machine leaves your member record (GitHub id, handle and display 
 
 Known limits:
 
-- macOS and Linux (including WSL) only. Node.js 20 or newer; the Codex deleted-history fill also needs `node:sqlite` (Node.js 22.13 or newer) and is skipped on older versions.
+- macOS, Linux (including WSL) and Windows. Node.js 20 or newer; the Codex deleted-history fill also needs `node:sqlite` (Node.js 22.13 or newer) and is skipped on older versions.
 - Local logs are not provider attestation. Anyone can edit their own history files. The server runs sanity checks (impossible jumps, two machines uploading identical history) and holds uploads that fail them, but the leaderboard is self-reported usage, not a figure from Anthropic or OpenAI.
 - Models outside the connector's list of name patterns are not counted until a release adds them.
 - History deleted before Claude Code or Codex recorded a summary of it cannot be recovered.
 
 ## Requirements and contact
 
-- macOS or Linux, with Node.js 20 or newer (`node --version`).
-- `curl` and `bash` for the one-line installer; `launchctl` (macOS) or `crontab` (Linux) for the schedule.
+- macOS, Linux or Windows, with Node.js 20 or newer (`node --version`; get it from [nodejs.org](https://nodejs.org)).
+- `launchctl` (macOS), `crontab` (Linux) or Task Scheduler (Windows) for the schedule. The older `install.sh` command also needs `curl` and `bash`.
 - A GitHub account to approve each machine.
 
 Privacy questions, data access and deletion requests: [hello@thehourglass.ai](mailto:hello@thehourglass.ai). Our privacy policy is at [thehourglass.ai/privacy](https://thehourglass.ai/privacy).
